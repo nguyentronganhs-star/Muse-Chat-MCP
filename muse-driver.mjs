@@ -26,6 +26,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  APP_URL, MAX_DOWNLOAD_BYTES, isMuseMediaUrl, isMuseUrl, mediaExtension,
+  resolveAttachments, resolveThreadUrl, safeMediaName,
+} from './security.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -44,24 +48,34 @@ export const SELECTORS = {
   approvalStack: '[data-hatch-composer-approval-stack]',
 }
 
-const APP_URL = process.env.MUSE_URL || 'https://muse.ai/'
 const PROFILE_DIR =
   process.env.MUSE_PROFILE_DIR || path.join(__dirname, '.muse-profile')
 const HEADLESS = process.env.MUSE_HEADLESS === '1'
 const CHANNEL = process.env.MUSE_CHANNEL || 'chrome'
 const LAUNCH_TIMEOUT = Number(process.env.MUSE_LAUNCH_TIMEOUT_MS || 60000)
-// Streaming: only surface text that has been stable this long, so we never emit
-// a mid-generation "skeleton" that Muse later rewrites (which would duplicate in
-// an append-only SSE stream).
-const STREAM_QUIET_MS = Number(process.env.MUSE_STREAM_QUIET_MS || 600)
+const ATTACH_DIR = process.env.MUSE_ATTACH_DIR || ''
+const DOWNLOAD_DIR = process.env.MUSE_DOWNLOAD_DIR || path.join(__dirname, 'downloads')
+
+/**
+ * Chrome launch options. Playwright's defaults are kept on purpose: the browser
+ * identifies itself as automated, and this project does not try to hide that.
+ */
+export const launchOptions = () => ({
+  channel: CHANNEL,
+  headless: HEADLESS,
+  viewport: { width: 1366, height: 900 },
+  acceptDownloads: false,
+  args: ['--no-first-run', '--no-default-browser-check'],
+})
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-class MuseDriver {
-  constructor() {
+export class MuseDriver {
+  constructor({ attachDir = ATTACH_DIR, downloadDir = DOWNLOAD_DIR } = {}) {
+    this.attachDir = attachDir
+    this.downloadDir = downloadDir
     this.ctx = null
     this.page = null
-    this.browser = null
     this.lastError = null
     this._queue = Promise.resolve()
   }
@@ -81,65 +95,20 @@ class MuseDriver {
     if (this.isRunning()) return this.page
     const { chromium } = await import('playwright-core')
 
-    const launchPersistent = () =>
-      chromium.launchPersistentContext(PROFILE_DIR, {
-        channel: CHANNEL,
-        headless: HEADLESS,
-        viewport: { width: 1366, height: 900 },
-        acceptDownloads: false,
-        ignoreDefaultArgs: ['--enable-automation'],
-        args: [
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--disable-blink-features=AutomationControlled',
-          '--disable-features=Translate,OptimizationGuideModelDownloading',
-        ],
-      })
-    const attachCDP = async (url) => {
-      this.browser = await chromium.connectOverCDP(url)
-      this.ctx = this.browser.contexts()[0] || (await this.browser.newContext())
-    }
-
-    if (process.env.MUSE_CDP) {
-      // Escape hatch: attach to a Chrome you already started with
-      //   chrome.exe --remote-debugging-port=9222
-      // Reuses all your existing logins; the driver will not own the browser.
-      try {
-        await attachCDP(process.env.MUSE_CDP)
-      } catch (e) {
-        this.browser = null
-        this.ctx = null
-        this.ctx = await launchPersistent()
-      }
-    } else {
-      try {
-        this.ctx = await launchPersistent()
-      } catch (e) {
-        // The profile is probably locked by an already-running Chrome (e.g. one
-        // started with --remote-debugging-port=9222). Attach to it instead of
-        // failing; only if nothing is listening on the CDP port do we rethrow.
-        const msg = String((e && e.message) || e)
-        if (!/singleton|lock|profile|already running|browser is already/i.test(msg)) throw e
-        try {
-          await attachCDP('http://127.0.0.1:9222')
-        } catch {
-          throw new Error(
-            `Could not open the Muse Chrome profile (${PROFILE_DIR}): it is locked by ` +
-              `another Chrome window, and no debugger is listening on 127.0.0.1:9222. ` +
-              `Close the Chrome window using this profile, or restart it with ` +
-              `--remote-debugging-port=9222 and set MUSE_CDP=http://127.0.0.1:9222.`,
-          )
-        }
-      }
+    try {
+      this.ctx = await chromium.launchPersistentContext(PROFILE_DIR, launchOptions())
+    } catch (e) {
+      const msg = String((e && e.message) || e)
+      if (!/singleton|lock|already running|already in use|existing browser session/i.test(msg)) throw e
+      throw new Error(`The Muse Chrome profile (${PROFILE_DIR}) is in use. Close the Chrome window that uses it, then try again.`)
     }
 
     this.ctx.on('close', () => {
       this.ctx = null
       this.page = null
-      this.browser = null
     })
     const pages = this.ctx.pages()
-    this.page = pages.find((p) => p.url().includes('muse.ai')) || pages[0] || (await this.ctx.newPage())
+    this.page = pages.find((p) => isMuseUrl(p.url())) || pages[0] || (await this.ctx.newPage())
     this.page.setDefaultTimeout(LAUNCH_TIMEOUT)
     await this.gotoApp()
     return this.page
@@ -147,7 +116,7 @@ class MuseDriver {
 
   async gotoApp() {
     const p = await this.requirePage()
-    if (!p.url().startsWith('https://muse.ai')) {
+    if (!isMuseUrl(p.url())) {
       await p.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
     }
     return p
@@ -158,9 +127,18 @@ class MuseDriver {
     return this.page
   }
 
+  /** Throw unless the page is on muse.ai. Checked before every read, attach and keystroke. */
+  assertOnMuse() {
+    if (!this.isRunning() || !isMuseUrl(this.page.url())) {
+      throw new Error('refused: the browser is not on https://muse.ai (you may need to sign in with muse_login)')
+    }
+  }
+
   /** Cookie-based auth probe performed from inside the page origin. */
   async checkAuth() {
     const p = await this.requirePage()
+    // During sign-in the page is on a Meta login domain: never probe that origin.
+    if (!isMuseUrl(p.url())) return { status: 0, ok: false }
     try {
       const r = await p.evaluate(async () => {
         try {
@@ -216,6 +194,7 @@ class MuseDriver {
     await this.gotoApp()
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
+      if (!this.isRunning()) return { loggedIn: false, hint: 'The Chrome window was closed before sign-in finished.' }
       const auth = await this.checkAuth()
       if (auth.ok) return { loggedIn: true, viewerId: auth.viewerId || null }
       await sleep(2000)
@@ -245,65 +224,9 @@ class MuseDriver {
     return this._serial(() => this._newChat())
   }
 
-  /**
-   * Normalize attachment entries into Playwright file payloads.
-   * Accepts: "C:\\path\\img.png" | { path } | { url } (http/https/data:) |
-   *          { name, mimeType, buffer } (Buffer or base64 string).
-   */
-  async _toFilePayloads(files) {
-    const out = []
-    for (const f of files || []) {
-      if (!f) continue
-      let e = f
-      if (typeof e === 'string') e = /^(https?:|data:)/i.test(e) ? { url: e } : { path: e }
-
-      if (e.buffer) {
-        const buf = Buffer.isBuffer(e.buffer) ? e.buffer : Buffer.from(e.buffer, 'base64')
-        out.push({ name: e.name || 'file', mimeType: e.mimeType || 'application/octet-stream', buffer: buf })
-        continue
-      }
-      if (e.url && /^data:/i.test(e.url)) {
-        const m = e.url.match(/^data:([^;,]*)(;base64)?,(.*)$/s)
-        if (m) {
-          const buf = Buffer.from(m[3], m[2] ? 'base64' : 'utf8')
-          out.push({ name: e.name || `attachment`, mimeType: m[1] || e.mimeType || 'application/octet-stream', buffer: buf })
-          continue
-        }
-      }
-      if (e.url && /^file:\/\//i.test(e.url)) { out.push(fileURLToPath(e.url)); continue }
-      if (e.url && /^https?:\/\//i.test(e.url)) {
-        const res = await fetch(e.url)
-        if (!res.ok) throw new Error(`failed to fetch attachment ${e.url}: ${res.status}`)
-        const buf = Buffer.from(await res.arrayBuffer())
-        let name = e.name
-        if (!name) { try { name = decodeURIComponent(new URL(e.url).pathname.split('/').pop()) || 'attachment' } catch { name = 'attachment' } }
-        out.push({ name, mimeType: res.headers.get('content-type') || e.mimeType || 'application/octet-stream', buffer: buf })
-        continue
-      }
-      if (e.url) { out.push(e.url); continue } // bare local path passed via `url`
-      if (e.path) out.push(e.path)
-    }
-    return out
-  }
-
-  /** Attach files/images/videos to the composer (no send). */
-  async attachFiles(files) {
-    return this._serial(() => this._attachFiles(files))
-  }
-
-  async _attachFiles(files) {
-    const payloads = await this._toFilePayloads(files)
-    if (!payloads.length) return { ok: true, count: 0 }
-    const p = await this.requirePage()
-    await this.gotoApp()
-    await this.waitForComposer()
-    await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
-    await sleep(600) // let the app register the attachment(s)
-    return { ok: true, count: payloads.length }
-  }
-
   async waitForComposer(timeoutMs = 90000) {
     const p = await this.requirePage()
+    this.assertOnMuse()
     await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
     // wait until not busy (aria-busy on composer root)
     const root = p.locator(SELECTORS.composerRoot).first()
@@ -336,9 +259,11 @@ class MuseDriver {
    * Send a prompt and wait for the assistant reply to finish streaming.
    * @returns {Promise<{reply:string, messages:string[], threadUrl:string, elapsedMs:number, error?:string, timedOut?:boolean, needsApproval?:boolean}>}
    */
-  async _run(prompt, { timeoutMs = 240000, newThread = false, onDelta, files, chat } = {}) {
+  async _run(prompt, { timeoutMs = 240000, newThread = false, files, chat } = {}) {
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
+    // Validate first, so a refused file never leaves a half-written message behind.
+    const attachments = resolveAttachments(files, this.attachDir)
     const p = await this.requirePage()
     if (newThread) await this._newChat()
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
@@ -349,16 +274,15 @@ class MuseDriver {
     this.lastError = null
 
     // Attach images/videos/files (if any) before typing the prompt.
-    if (hasFiles) {
-      const payloads = await this._toFilePayloads(files)
-      if (payloads.length) {
-        await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
-        await sleep(800) // let the app ingest + preview the attachment(s)
-      }
+    if (attachments.length) {
+      this.assertOnMuse()
+      await p.locator(SELECTORS.fileInput).first().setInputFiles(attachments)
+      await sleep(800) // let the app ingest + preview the attachment(s)
     }
 
     const before = await p.locator(SELECTORS.assistant).count()
 
+    this.assertOnMuse()
     // Focus + fill the composer. insertText is O(1) for big prompts;
     // fall back to per-key typing if the editor ignores it.
     const editor = p.locator(SELECTORS.editor).first()
@@ -372,6 +296,7 @@ class MuseDriver {
     }
     await sleep(150)
 
+    this.assertOnMuse()
     const t0 = Date.now()
     await p.keyboard.press('Enter')
 
@@ -393,7 +318,6 @@ class MuseDriver {
     const deadline = t0 + timeoutMs
     let started = false
     let lastText = ''
-    let committed = ''
     let stableSince = Date.now()
     let timedOut = false
 
@@ -408,11 +332,6 @@ class MuseDriver {
           stableSince = Date.now()
         }
         const idle = Date.now() - stableSince
-        // Commit only stable + monotonic growth (never a re-written draft).
-        if (onDelta && txt && txt !== committed && txt.startsWith(committed) && idle >= STREAM_QUIET_MS) {
-          committed = txt
-          try { onDelta(committed) } catch { /* ignore */ }
-        }
         if (stop === 0 && ((started && idle > 1200) || (!started && idle > 2500))) break
       }
       if (await p.locator(SELECTORS.errorNotice).count()) {
@@ -422,17 +341,13 @@ class MuseDriver {
     }
     if (Date.now() >= deadline) timedOut = true
 
+    this.assertOnMuse()
     const items = await p.locator(SELECTORS.assistant).evaluateAll(
       (els, start) => els.slice(start).map((e) => (e.innerText || '').trim()).filter(Boolean),
       before,
     )
     const reply = (items.length ? items[items.length - 1] : lastText).trim()
     const needsApproval = (await p.locator(SELECTORS.approvalStack).count()) > 0
-
-    // Flush any remainder that arrived after the last stable commit.
-    if (onDelta && reply && reply !== committed && reply.startsWith(committed)) {
-      try { onDelta(reply) } catch { /* ignore */ }
-    }
 
     return {
       reply,
@@ -450,14 +365,6 @@ class MuseDriver {
     return this._serial(() => this._run(prompt, opts))
   }
 
-  /**
-   * Same as chat(), but streams incremental text.
-   * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
-   */
-  async chatStream(prompt, opts = {}) {
-    return this._serial(() => this._run(prompt, opts))
-  }
-
   async readLast() {
     return this._serial(() => this._readLast())
   }
@@ -465,6 +372,7 @@ class MuseDriver {
   async _readLast() {
     const p = await this.requirePage()
     await this.gotoApp()
+    this.assertOnMuse()
     const n = await p.locator(SELECTORS.assistant).count()
     if (!n) return { reply: '', messages: [], threadUrl: p.url() }
     const reply = await p.locator(SELECTORS.assistant).last().innerText().catch(() => '')
@@ -480,6 +388,7 @@ class MuseDriver {
     const p = await this.requirePage()
     await this.gotoApp()
     await sleep(400)
+    this.assertOnMuse()
     let chats = await p.locator(SELECTORS.threadRow).evaluateAll((els) =>
       els.map((el) => ({
         title: (el.innerText || '').replace(/\s+/g, ' ').replace(/\s*More thread actions\s*$/i, '').trim(),
@@ -497,7 +406,7 @@ class MuseDriver {
    * Open a chat. `target` can be:
    *   - a number         -> chat index from listChats()
    *   - a title/name     -> matched (substring, case-insensitive) against the sidebar
-   *   - a thread URL or bare thread id (uuid) -> navigated to directly
+   *   - a https://muse.ai/thread/<id> URL or bare thread id (uuid) -> navigated to directly
    *   - null/undefined   -> the home / main chat
    */
   async openChat(target) {
@@ -515,8 +424,8 @@ class MuseDriver {
       await row.click()
     } else {
       const s = String(target).trim()
-      if (/^https?:\/\//i.test(s)) {
-        await p.goto(s, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+      if (/^[a-z][a-z0-9+.-]*:/i.test(s) && s.includes('//')) {
+        await p.goto(resolveThreadUrl(s), { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
       } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
         await p.goto(`https://muse.ai/thread/${s}`, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
       } else {
@@ -538,6 +447,7 @@ class MuseDriver {
 
   async _readChat(max = 100) {
     const p = await this.requirePage()
+    this.assertOnMuse()
     const all = await p.locator(SELECTORS.message).evaluateAll((els) =>
       els
         .map((el) => {
@@ -559,10 +469,11 @@ class MuseDriver {
     return this._serial(() => this._chatMedia(chat, opts))
   }
 
-  async _chatMedia(chat, { download = false, dir } = {}) {
+  async _chatMedia(chat, { download = false } = {}) {
     const p = await this.requirePage()
     if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
+    this.assertOnMuse()
     const items = await p.locator(SELECTORS.message).evaluateAll((els) =>
       els
         .map((el, index) => {
@@ -579,55 +490,56 @@ class MuseDriver {
     )
     const all = [...new Set(items.flatMap((m) => m.urls))]
     const result = { items, urls: all, count: all.length, threadUrl: p.url() }
-    if (download && all.length) result.downloads = await this._downloadMedia(all, dir)
+    if (download && all.length) result.downloads = await this._downloadMedia(all)
     return result
   }
 
-  async downloadMedia(urls, dir) {
-    return this._serial(() => this._downloadMedia(urls, dir))
-  }
-
-  async _downloadMedia(urls, dir) {
-    const outDir = dir || path.join(__dirname, 'downloads')
+  /** Save Muse-hosted media into the download folder. Everything else is reported, not fetched. */
+  async _downloadMedia(urls) {
+    const outDir = path.resolve(this.downloadDir)
     fs.mkdirSync(outDir, { recursive: true })
-    const p = this.page
     const saved = []
     for (const u of urls) {
+      const label = u.startsWith('blob:') ? 'blob' : u
       try {
-        let buf = null
-        let mime = ''
-        // Prefer fetching inside the page: handles blob: URLs and cookie-authed http.
-        if (p && !p.isClosed()) {
-          const r = await p.evaluate(async (url) => {
-            try {
-              const res = await fetch(url)
-              const ab = await res.arrayBuffer()
-              const bytes = new Uint8Array(ab)
-              let s = ''
-              const CH = 0x8000
-              for (let i = 0; i < bytes.length; i += CH) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH))
-              return { ok: res.ok, status: res.status, mime: res.headers.get('content-type') || '', b64: btoa(s), len: bytes.length }
-            } catch (e) { return { ok: false, error: String(e) } }
-          }, u)
-          if (r && r.ok && r.b64) { buf = Buffer.from(r.b64, 'base64'); mime = r.mime }
-          else if (r && r.error) throw new Error(r.error)
-        }
-        if (!buf) {
-          const res = await fetch(u)
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          buf = Buffer.from(await res.arrayBuffer())
-          mime = res.headers.get('content-type') || ''
-        }
-        const ext = mime.includes('mp4') ? '.mp4' : mime.includes('webm') ? '.webm' : mime.includes('webp') ? '.webp'
-          : mime.includes('png') ? '.png' : (mime.includes('jpeg') || mime.includes('jpg')) ? '.jpg' : mime.includes('gif') ? '.gif' : ''
-        let name = 'media'
-        try { name = decodeURIComponent(new URL(u).pathname.split('/').pop() || 'media') } catch { /* blob: -> uuid */ }
-        if (!path.extname(name)) name += ext || '.bin'
-        const dest = path.join(outDir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${name}`)
-        fs.writeFileSync(dest, buf)
-        saved.push({ url: u.startsWith('blob:') ? 'blob' : u, file: dest, bytes: buf.length, mime })
+        if (!isMuseMediaUrl(u)) throw new Error('refused: not a Muse media link')
+        this.assertOnMuse()
+        // Fetched inside the page: handles blob: URLs, and CORS still applies to redirects.
+        const r = await this.page.evaluate(async ({ url, max }) => {
+          try {
+            const res = await fetch(url)
+            const mime = res.headers.get('content-type') || ''
+            if (!res.ok) return { error: `HTTP ${res.status}` }
+            if (Number(res.headers.get('content-length')) > max) return { error: 'refused: file is too large' }
+            const chunks = []
+            let total = 0
+            const reader = res.body.getReader()
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              total += value.length
+              if (total > max) { await reader.cancel(); return { error: 'refused: file is too large' } }
+              chunks.push(value)
+            }
+            const b64 = await new Promise((resolve, reject) => {
+              const fr = new FileReader()
+              fr.onload = () => resolve(String(fr.result).split(',')[1] || '')
+              fr.onerror = () => reject(fr.error)
+              fr.readAsDataURL(new Blob(chunks))
+            })
+            return { mime, b64 }
+          } catch (e) { return { error: String(e) } }
+        }, { url: u, max: MAX_DOWNLOAD_BYTES })
+        if (r.error) throw new Error(r.error)
+        const ext = mediaExtension(r.mime)
+        if (!ext) throw new Error(`refused: not an allowed media type (${r.mime || 'unknown'})`)
+        const buf = Buffer.from(r.b64, 'base64')
+        const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+        const dest = path.join(outDir, `${unique}-${safeMediaName(u, ext)}`)
+        fs.writeFileSync(dest, buf, { flag: 'wx' })
+        saved.push({ url: label, file: dest, bytes: buf.length, mime: r.mime })
       } catch (e) {
-        saved.push({ url: u.startsWith('blob:') ? 'blob' : u, error: String((e && e.message) || e) })
+        saved.push({ url: label, error: String((e && e.message) || e) })
       }
     }
     return { dir: outDir, saved }
@@ -641,6 +553,7 @@ class MuseDriver {
   async _dumpDom(maxChars = 20000) {
     const p = await this.requirePage()
     await this.gotoApp()
+    this.assertOnMuse()
     const info = await p.evaluate((sels) => {
       const pick = (s) => document.querySelector(s)
       const log = pick('[role="log"]')
@@ -663,14 +576,6 @@ class MuseDriver {
   }
 
   async close() {
-    if (this.browser) {
-      // CDP-attached: disconnect only, never kill the user's browser.
-      await this.browser.close().catch(() => {})
-      this.browser = null
-      this.ctx = null
-      this.page = null
-      return { ok: true, disconnected: true }
-    }
     if (this.ctx) {
       await this.ctx.close().catch(() => {})
       this.ctx = null

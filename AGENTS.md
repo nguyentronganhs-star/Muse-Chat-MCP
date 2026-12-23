@@ -1,35 +1,25 @@
-# AGENTS.md — Muse-Chat-MCP
-
-Guidance for AI coding agents working in this repository.
-
-## What this is
-
-MCP server + OpenAI-compatible HTTP shim that expose Meta Muse (`muse.ai`, "Hatch") by
-driving a real, logged-in Chrome with Playwright. See `README.md` for usage.
+# AGENTS.md — Muse-Chat-MCP (hardened fork)
 
 ## Map
 
-- `muse-driver.mjs` — browser driver (selectors, `_run`/`chat`/`chatStream`, `_serial`).
-- `muse-server.mjs` — MCP stdio server (7 tools) + shim bootstrap; `--self-test`,
-  `--dump-dom`, `--serve-only`.
-- `muse-openai-shim.mjs` — OpenAI shim (`/v1/models`, `/v1/chat/completions`).
-- `muse-cli.mjs` — CLI over the shim.
-- `docs/index.html` — GitHub Pages landing page.
+- `security.mjs` — the limits: allowed URLs, attachment folder, downloadable media.
+- `muse-driver.mjs` — browser driver (selectors, `_run`/`chat`, `_serial`).
+- `muse-server.mjs` — MCP stdio server; `--login`, `--self-test`, `--dump-dom`.
+- `test/` — unit tests, a stdio test, and the driver against a fake Muse page.
 
 ## Invariants (do not break)
 
-- CDP-attached sessions **disconnect only** on close — never kill the user's browser.
+- No network listener. stdio is the only way in.
+- Do not hide that the browser is automated, and do not work around bot checks.
+- Navigate only through `resolveThreadUrl` or `APP_URL`; call `assertOnMuse()` before reading, typing or attaching.
+- Attach files only through `resolveAttachments`; save files only through `_downloadMedia`.
 - All browser work is serialized through `driver._serial`.
-- Streaming emits only **monotonic, stability-quieted** text; exactly one `finish_reason`.
-- Tool calling is **decision-only** (Muse must not actually execute the tool).
-- Prompts are sent **verbatim** — never add `### USER/### ASSISTANT` roleplay markers or a
-  "continue the conversation" wrapper; Muse flags those as prompt-injection and refuses.
-- Attachments go on the hidden composer `input[type="file"]` via `setInputFiles`.
-- **Never** commit secrets: no `.muse-profile/`, no `*.har`, no tokens.
+- Send prompts verbatim, without role markers.
+- Never commit `.muse-profile/`, `*.har` or tokens.
 
 ## Verify changes
 
 ```bash
-npm run selftest
-node muse-cli.mjs "Say hello in three words."
+npm test
+npm audit
 ```

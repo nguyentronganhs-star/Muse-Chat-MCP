@@ -1,8 +1,8 @@
 {
   "name": "muse-chat-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "MCP server + OpenAI-compatible HTTP shim that let any MCP or OpenAI client use Meta Muse (muse.ai, the \"Hatch\" agent) by driving your real, logged-in Chrome.",
+  "description": "MCP server (stdio only) that lets any MCP client use Meta Muse (muse.ai) by driving your own logged-in Chrome. Security-hardened fork.",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -10,8 +10,6 @@
     "meta",
     "hatch",
     "playwright",
-    "openai",
-    "openai-compatible",
     "llm",
     "browser-automation",
     "claude-desktop",
@@ -19,30 +17,30 @@
   ],
   "license": "MIT",
   "author": "duclm1x1",
-  "homepage": "https://github.com/duclm1x1/Muse-Chat-MCP#readme",
+  "homepage": "https://github.com/nguyentronganhs-star/Muse-Chat-MCP#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/duclm1x1/Muse-Chat-MCP.git"
+    "url": "git+https://github.com/nguyentronganhs-star/Muse-Chat-MCP.git"
   },
   "bugs": {
-    "url": "https://github.com/duclm1x1/Muse-Chat-MCP/issues"
+    "url": "https://github.com/nguyentronganhs-star/Muse-Chat-MCP/issues"
   },
   "bin": {
-    "muse-mcp": "muse-server.mjs",
-    "muse": "muse-cli.mjs"
+    "muse-mcp": "muse-server.mjs"
   },
   "scripts": {
     "start": "node muse-server.mjs",
-    "muse": "node muse-cli.mjs",
     "selftest": "node muse-server.mjs --self-test",
-    "dump": "node muse-server.mjs --dump-dom"
+    "dump": "node muse-server.mjs --dump-dom",
+    "login": "node muse-server.mjs --login",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.31.0",
-    "playwright-core": "^1.63.0",
-    "zod": "^3.25.0"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "playwright-core": "1.66.1",
+    "zod": "4.6.7"
   }
 }

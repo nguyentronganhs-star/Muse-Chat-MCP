@@ -13,7 +13,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const driverUrl = pathToFileURL(path.join(__dirname, '..', 'muse-driver.mjs')).href
-process.env.MUSE_CDP = process.env.MUSE_CDP || 'http://127.0.0.1:9222'
 const { driver } = await import(driverUrl)
 
 const RAW_DIR = path.join(__dirname, 'raw')

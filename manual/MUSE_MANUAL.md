@@ -1,5 +1,7 @@
 # Muse Manual — làm video / ảnh / content tốt nhất
 
+> **Lưu ý (bản fork này):** `muse-cli.mjs` đã bị gỡ. Thay các lệnh `muse-cli` bên dưới bằng công cụ MCP `muse_chat`, `muse_read_chat` và `muse_media`.
+
 > **Phiên bản:** v1 · **Cập nhật:** 2026-09-30
 > **Nguồn:** phỏng vấn trực tiếp **Meta Muse** (muse.ai) qua cầu `Muse-Chat-MCP`, hỏi như người dùng thật
 > (bộ câu hỏi trong `manual/`, nguyên văn đáp án ở `manual/raw/`).
